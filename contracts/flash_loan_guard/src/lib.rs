@@ -1,7 +1,7 @@
 #![no_std]
 use soroban_sdk::{
     contract, contractimpl, contracttype, contractclient, symbol_short,
-    Address, Env,
+    Address, Env, Vec,
 };
 
 // ---------------------------------------------------------------------------
@@ -69,6 +69,19 @@ pub struct PriceSnapshot {
     pub oracle_timestamp: u64,
     /// Sequence number from oracle for detecting reordered updates.
     pub oracle_sequence: u64,
+}
+
+#[contracttype]
+#[derive(Clone)]
+pub struct OracleFreshness {
+    pub last_timestamp: u64,
+    pub last_sequence: u64,
+}
+
+#[contracttype]
+#[derive(Clone)]
+pub struct PriceSequenceHistory {
+    pub entries: Vec<PriceSnapshot>,
 }
 
 // ---------------------------------------------------------------------------
@@ -164,15 +177,42 @@ impl FlashLoanGuardContract {
             }
         }
 
+        let new_snap = PriceSnapshot {
+            price,
+            ledger: current_ledger,
+            oracle_timestamp,
+            oracle_sequence,
+        };
+
+        env.storage().instance().set(&DataKey::PriceSnapshot, &new_snap);
+
+        // Persist oracle freshness tuple for durable checks
         env.storage().instance().set(
-            &DataKey::PriceSnapshot,
-            &PriceSnapshot {
-                price,
-                ledger: current_ledger,
-                oracle_timestamp,
-                oracle_sequence,
+            &DataKey::OracleFreshness,
+            &OracleFreshness {
+                last_timestamp: oracle_timestamp,
+                last_sequence: oracle_sequence,
             },
         );
+
+        // Maintain short sequence history to detect oscillation/flips
+        let mut history: Vec<PriceSnapshot> = if let Some(h) = env
+            .storage()
+            .instance()
+            .get::<DataKey, PriceSequenceHistory>(&DataKey::PriceSequenceHistory)
+        {
+            h.entries
+        } else {
+            Vec::new(&env)
+        };
+
+        history.push_back(new_snap.clone());
+        // keep last 5 entries
+        while history.len() > 5 {
+            history.remove(0);
+        }
+
+        env.storage().instance().set(&DataKey::PriceSequenceHistory, &PriceSequenceHistory { entries: history });
 
         env.events().publish((symbol_short!("Snapshot"),), (price, current_ledger, oracle_timestamp, oracle_sequence));
     }
@@ -250,6 +290,36 @@ impl FlashLoanGuardContract {
                 (snap.price, current_price, deviation_bps),
             );
             panic!("flash-loan guard: price deviation exceeds threshold");
+        }
+
+        // --- Extra sequencing/oscillation detection ---
+        if let Some(history_wrapper) = env
+            .storage()
+            .instance()
+            .get::<DataKey, PriceSequenceHistory>(&DataKey::PriceSequenceHistory)
+        {
+            let hist = history_wrapper.entries;
+            if hist.len() >= 3 {
+                // look at last 3 price moves
+                let l = hist.len();
+                let p0 = hist.get_unchecked(l - 3).price;
+                let p1 = hist.get_unchecked(l - 2).price;
+                let p2 = hist.get_unchecked(l - 1).price;
+
+                let dir1 = if p1 > p0 { 1 } else { -1 };
+                let dir2 = if p2 > p1 { 1 } else { -1 };
+
+                // If directions alternate (oscillation) and magnitude is significant, flag
+                if dir1 != dir2 {
+                    let change1 = if p0 > 0 { ((p1 - p0).abs() * 10_000) / p0 } else { 0 };
+                    let change2 = if p1 > 0 { ((p2 - p1).abs() * 10_000) / p1 } else { 0 };
+                    let mag = if change1 > change2 { change1 } else { change2 };
+                    if mag > config.max_consecutive_price_change_bps {
+                        env.events().publish((symbol_short!("OscAtk"),), (p0, p1, p2, mag));
+                        panic!("flash-loan guard: detected oscillation in oracle prices");
+                    }
+                }
+            }
         }
 
         env.events().publish(
